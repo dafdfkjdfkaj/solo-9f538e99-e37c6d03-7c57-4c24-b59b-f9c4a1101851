@@ -1,0 +1,31 @@
+services:
+  db-regression-ci:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: db-regression-ci:latest
+    container_name: db-regression-ci
+    ports:
+      - "8000:8000"
+    environment:
+      # 三个 SQLite 样例库与快照都放在卷内
+      REGRESSION_DATA_DIR: /app/data
+      REGRESSION_SLOT_COUNT: "2"
+      REGRESSION_CASE_TIMEOUT: "180"
+    volumes:
+      - regression-data:/app/data
+    restart: unless-stopped
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=3).status==200 else 1)"
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 8s
+
+volumes:
+  regression-data:
+    name: db-regression-ci-data

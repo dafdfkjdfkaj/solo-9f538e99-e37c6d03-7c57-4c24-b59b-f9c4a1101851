@@ -1,0 +1,138 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>数据库升级回归 · 本地 CI 控制台</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <div class="brand-logo">🧪</div>
+    <div>
+      <h1>数据库升级回归 · 本地 CI 控制台</h1>
+      <p class="subtitle">主库 / 报表库 / 审计库 三个 SQLite 样例库 · 2 个执行位并行 · 每例独占所需全部库 · 用例退出后恢复成功方可再用</p>
+    </div>
+  </div>
+  <div class="health" id="healthBadge"><span class="dot dot-unknown"></span><span id="healthText">检查服务…</span></div>
+</header>
+
+<main class="container">
+  <!-- ① 样例库状态 -->
+  <section class="panel">
+    <div class="panel-head">
+      <h2><span class="step">①</span> 内置 SQLite 样例库</h2>
+      <span class="panel-note">每批开跑前三个库均从 golden 快照重置为 1.0.0 样例初态</span>
+    </div>
+    <div class="db-cards" id="dbCards"></div>
+  </section>
+
+  <!-- ② 用例选择 -->
+  <section class="panel">
+    <div class="panel-head">
+      <h2><span class="step">②</span> 选择本批 pytest 用例</h2>
+      <div class="toolbar">
+        <button type="button" class="btn-mini" id="selectAllBtn">全选</button>
+        <button type="button" class="btn-mini" id="selectNoneBtn">清空</button>
+        <span class="selected-count" id="selectedCount"></span>
+      </div>
+    </div>
+    <div class="table-wrap">
+      <table class="pick-table">
+        <thead>
+          <tr><th class="col-check"></th><th>用例</th><th>所需独占库</th><th class="col-group">分组</th></tr>
+        </thead>
+        <tbody id="caseTbody"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- ③ 故障注入 -->
+  <section class="panel">
+    <div class="panel-head">
+      <h2><span class="step">③</span> 故障注入演练</h2>
+      <span class="panel-note">故障只影响当前批次；恢复失败的库本批停用，其他库照常供用</span>
+    </div>
+    <div class="fault-grid">
+      <div class="fault-box">
+        <div class="fault-title">
+          <label class="check-label">
+            <input type="checkbox" id="caseFaultEnable" />
+            <strong>模拟用例「提交改动后失败」</strong>
+          </label>
+        </div>
+        <div class="fault-body">
+          <label for="caseFaultSelect">目标用例</label>
+          <select id="caseFaultSelect" class="input"></select>
+          <p class="hint">该用例的 pytest 子进程注入 <code>REGRESSION_CASE_FAULT=commit_then_fail</code>：
+            真实执行升级写库并 <code>COMMIT</code> 后调用 <code>pytest.fail</code>，用于验证写后恢复。</p>
+        </div>
+      </div>
+      <div class="fault-box">
+        <div class="fault-title"><strong>指定库的恢复行为</strong></div>
+        <div class="fault-body" id="restoreFaultRows"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ④ 启动与执行位 -->
+  <section class="panel action-panel">
+    <div class="action-row">
+      <button type="button" id="startBtn" class="btn-primary">▶ 启动批次实跑</button>
+      <button type="button" id="cancelBtn" class="btn-danger" disabled>■ 取消排队用例</button>
+      <span class="batch-meta" id="batchMeta">空闲：选择用例后启动一批真实 pytest</span>
+    </div>
+    <div class="progress-track"><div class="progress-bar" id="progressBar" style="width:0%"></div></div>
+    <div class="slots" id="slots">
+      <div class="slot" data-slot="A"><span class="slot-tag">执行位 A</span><span class="slot-body">空闲</span></div>
+      <div class="slot" data-slot="B"><span class="slot-tag">执行位 B</span><span class="slot-body">空闲</span></div>
+    </div>
+  </section>
+
+  <!-- ⑤ 每例结果 -->
+  <section class="panel">
+    <div class="panel-head">
+      <h2><span class="step">④</span> 每例等待时间 · 实跑结果 / 停跑原因</h2>
+      <span class="panel-note" id="batchStatusText"></span>
+    </div>
+    <div class="table-wrap">
+      <table class="run-table">
+        <thead>
+          <tr>
+            <th class="col-seq">#</th>
+            <th>用例</th>
+            <th>所需库</th>
+            <th>执行位</th>
+            <th class="col-num">等待时间</th>
+            <th class="col-num">实跑耗时</th>
+            <th>状态 / 结果 / 停跑原因</th>
+            <th class="col-restore">恢复</th>
+            <th class="col-expand"></th>
+          </tr>
+        </thead>
+        <tbody id="runTbody">
+          <tr class="placeholder-row"><td colspan="9">尚未启动批次</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- ⑥ 事件流 -->
+  <section class="panel">
+    <div class="panel-head">
+      <h2><span class="step">⑤</span> 调度 / 占用 / 恢复事件流</h2>
+      <button type="button" class="btn-mini" id="clearLogBtn">清空显示</button>
+    </div>
+    <div class="event-log" id="eventLog"><div class="log-placeholder">批次事件将在此实时输出…</div></div>
+  </section>
+
+  <footer class="footer">
+    <span>Flask + pytest + SQLite（Python 3.11）</span>
+    <span>启动：<code>docker compose up --build</code> 后访问 http://localhost:8000</span>
+  </footer>
+</main>
+
+<script src="/static/app.js"></script>
+</body>
+</html>
