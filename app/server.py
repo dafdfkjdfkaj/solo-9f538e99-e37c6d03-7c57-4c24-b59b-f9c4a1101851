@@ -69,13 +69,17 @@ def create_app(orchestrator: Orchestrator | None = None) -> Flask:
             },
         })
 
+    def wants_observe() -> bool:
+        """详情是否做尽力观测（默认 1）；?observe=0 时只返回已知状态/结案快照。"""
+        return request.args.get("observe", "1") not in ("0", "false", "no")
+
     @app.get("/api/state")
     def api_state() -> Any:
         current = orch().current_batch()
         if current is None:
             return jsonify({"active": False, "batch": None})
         return jsonify({"active": current.status == BATCH_RUNNING,
-                        "batch": orch().snapshot(current.id)})
+                        "batch": orch().snapshot(current.id, observe_db=wants_observe())})
 
     @app.post("/api/batches")
     def api_start_batch() -> Any:
@@ -94,7 +98,9 @@ def create_app(orchestrator: Orchestrator | None = None) -> Flask:
             return jsonify({"error": str(exc)}), 409
         except Exception as exc:  # noqa: BLE001
             return jsonify({"error": f"启动批次失败：{exc!r}"}), 500
-        return jsonify({"batch_id": batch.id, "batch": orch().snapshot(batch.id)}), 201
+        # 启动响应不做详情观测：避免一次慢的库读取拖住“已受理”的返回
+        return jsonify({"batch_id": batch.id,
+                        "batch": orch().snapshot(batch.id, observe_db=False)}), 201
 
     @app.get("/api/batches")
     def api_list_batches() -> Any:
@@ -102,7 +108,7 @@ def create_app(orchestrator: Orchestrator | None = None) -> Flask:
 
     @app.get("/api/batches/<batch_id>")
     def api_get_batch(batch_id: str) -> Any:
-        snap = orch().snapshot(batch_id)
+        snap = orch().snapshot(batch_id, observe_db=wants_observe())
         if snap is None:
             return jsonify({"error": f"批次不存在：{batch_id}"}), 404
         return jsonify({"batch": snap})
@@ -113,7 +119,8 @@ def create_app(orchestrator: Orchestrator | None = None) -> Flask:
             batch = orch().cancel_batch(batch_id)
         except KeyError as exc:
             return jsonify({"error": str(exc)}), 404
-        return jsonify({"batch": orch().snapshot(batch.id)})
+        # 取消必须立刻生效，不等详情观测
+        return jsonify({"batch": orch().snapshot(batch.id, observe_db=False)})
 
     return app
 

@@ -24,8 +24,14 @@ from typing import Any
 
 from . import config
 from .catalog import CaseDef
-from .db_manager import DatabaseManager, RestoreError, RestoreInfo
+from .db_manager import (
+    DatabaseManager,
+    DbObservation,
+    RestoreError,
+    RestoreInfo,
+)
 from .runner import PytestRunner, PytestResult
+from .sample_data import SEED_VERSION as SAMPLE_VERSION
 
 # ------------------------------------------------------------------ 状态常量
 STATUS_QUEUED = "queued"        # 排队等待派发
@@ -150,6 +156,14 @@ class DbRuntime:
     disabled_reason: str | None = None
     restore_count: int = 0
     last_restore: RestoreRecord | None = None
+    #: 批次开跑时从 golden 重置得到的基准（版本/校验和均以该次恢复核验为准）
+    initial: RestoreInfo | None = None
+    #: 批次初态基准的观测时刻
+    initial_at: float | None = None
+    #: 最近一次可核实的版本/校验和（成功恢复或批次初态基准）；无则 None
+    last_verified: DbObservation | None = None
+    #: 批次结案时的冻结节快照（状态/版本/校验和/来源/说明），见 Batch._conclude
+    concluded: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         meta = config.DB_META[self.name]
@@ -164,8 +178,18 @@ class DbRuntime:
             "disabled_reason": self.disabled_reason,
             "restore_count": self.restore_count,
             "last_restore": self.last_restore.to_dict() if self.last_restore else None,
-            "checksum": None,  # 由 snapshot 填充（需要读文件，避免持锁 IO）
+            "baseline": {
+                "version": SAMPLE_VERSION if self.initial is not None else None,
+                "checksum": self.initial.checksum if self.initial else None,
+                "observed_clock": _fmt_clock(self.initial_at) if self.initial_at else None,
+            },
+            "concluded": self.concluded,
+            # 展示字段由 Batch.to_dict 按“结案快照 / 实时观测 / 上次核验”填充
             "version": None,
+            "checksum": None,
+            "source": "none",
+            "note": None,
+            "observed_clock": None,
         }
 
 
@@ -213,15 +237,12 @@ class Batch:
 
     def to_dict(self, db_manager: DatabaseManager | None = None) -> dict[str, Any]:
         db_dicts = []
+        # 以“是否已冻结结案快照”判定历史批次，而不是看 status：
+        # 终态与冻结在同一临界区内完成，避免出现“已结束但值未冻结”的窗口。
+        snapshotted = any(dr.concluded is not None for dr in self.dbs.values())
         for name, dr in self.dbs.items():
             d = dr.to_dict()
-            if db_manager is not None:
-                try:
-                    d["checksum"] = db_manager.checksum(name)[:12]
-                    d["version"] = db_manager.read_version(name)
-                except Exception:  # noqa: BLE001 - 快照展示不应因读取失败而崩
-                    d["checksum"] = None
-                    d["version"] = None
+            d.update(self._db_display(dr, snapshotted=snapshotted, db_manager=db_manager))
             db_dicts.append(d)
         slots = []
         for sid, s in self.slots.items():
@@ -251,6 +272,131 @@ class Batch:
             "events": [e.to_dict() for e in self.events],
             "finished_clock": _fmt_clock(self.finished_at),
         }
+
+    def fill_live_observation(self, snap: dict[str, Any], db_manager: DatabaseManager) -> None:
+        """对已构建的批次快照补齐“运行态的尽力观测”（不排队等写锁）。
+
+        历史批次（已冻结结案快照）不做实时读取，避免用新批次文件值冒充旧批。
+        """
+        if any(dr.concluded is not None for dr in self.dbs.values()):
+            return
+        for dbd in snap.get("dbs", []):
+            dr = self.dbs.get(dbd.get("name"))
+            if dr is not None:
+                dbd.update(self._db_display(dr, snapshotted=False, db_manager=db_manager))
+        if not snap.get("dbs"):
+            return
+        # 若批次在本拍读快照后才结案，按已冻结值纠正（避免读路径与结案竞争）
+        for dbd in snap["dbs"]:
+            dr = self.dbs.get(dbd.get("name"))
+            if dr is not None and dr.concluded is not None:
+                dbd.update(self._db_display(dr, snapshotted=True, db_manager=None))
+
+    # -- 库展示字段：结案快照优先，运行中尽力观测，读不到标未知/上次核验 ----------
+    def _db_display(
+        self, dr: DbRuntime, snapshotted: bool, db_manager: DatabaseManager | None,
+    ) -> dict[str, Any]:
+        if dr.concluded is not None:
+            return {
+                "version": dr.concluded.get("version"),
+                "checksum": dr.concluded.get("checksum"),
+                "source": "concluded",
+                "note": dr.concluded.get("note"),
+                "observed_clock": dr.concluded.get("observed_clock"),
+            }
+
+        if snapshotted:
+            # 历史批次：结案时没能核实的值只能如实标未知，不再读当前文件冒充
+            return {
+                "version": None,
+                "checksum": None,
+                "source": "unknown",
+                "note": "结案时未能核实该库版本/校验和",
+                "observed_clock": None,
+            }
+
+        source = "unknown"
+        note = None
+        obs: DbObservation | None = db_manager.observe(dr.name) if db_manager is not None else None
+        last_ok = dr.last_verified
+        if db_manager is None:
+            # 明确不做观测（列表/写操作立即返回）：不读文件；
+            # 有上次核验值就注明来源，否则只能标未知。
+            if last_ok is not None:
+                version, checksum = last_ok.version, last_ok.checksum
+                source = "last_verified"
+                note = (f"本次未做实时读取；取自上次核验"
+                        f"（{_fmt_clock(last_ok.observed_at)}）")
+            else:
+                version, checksum = None, None
+                source = "unknown"
+                note = "本次未做实时读取，且当前批次尚未核验过该库"
+        elif obs is not None and obs.readable:
+            version, checksum = obs.version, obs.checksum[:12]
+            source = "live"
+        elif last_ok is not None:
+            # 本批读不到：可注明取自上次核验（不与“实时读取”混淆）
+            version, checksum = last_ok.version, last_ok.checksum
+            note = obs.note if obs is not None and obs.note else "本批读取失败"
+            note = f"{note}；先沿用上次核验值（{_fmt_clock(last_ok.observed_at)}）"
+            source = "last_verified"
+        else:
+            version, checksum = None, None
+            note = obs.note if obs is not None else "当前批次尚未核验过该库"
+            source = "unknown"
+        return {
+            "version": version,
+            "checksum": checksum,
+            "source": source,
+            "note": note,
+            "observed_clock": _fmt_clock(obs.observed_at) if obs is not None else None,
+        }
+
+    def _conclude(self, db_manager: DatabaseManager | None) -> None:
+        """批次结案：冻结各库状态，并尽力核实版本/校验和（绝不排队等写锁）。
+
+        结案时读不到的值直接标未知；已有上次核验值时在说明里注明其来源与时间，
+        但不把它冒充成结案实测值。
+        """
+        finished_at = self.finished_at or time.time()
+        for name, dr in self.dbs.items():
+            obs = db_manager.observe(name) if db_manager is not None else None
+            last_ok = dr.last_verified
+            verified = bool(obs is not None and obs.readable)
+            if verified:
+                # 以本次结案观测为准，并把它记为新的“上次核验值”
+                dr.last_verified = DbObservation(
+                    name=name, version=obs.version, checksum=(
+                        obs.checksum[:12] if obs.checksum else None),
+                    readable=True, observed_at=obs.observed_at,
+                )
+                note = None
+            elif last_ok is not None:
+                note = (
+                    f"结案时未核实（{obs.note if obs is not None and obs.note else '读取失败'}）；"
+                    f"上次核验值取自 {_fmt_clock(last_ok.observed_at) or '更早'}："
+                    f"{last_ok.version} / {last_ok.checksum}"
+                )
+            else:
+                note = f"结案时未核实（{obs.note if obs is not None else '无可用观测'}）"
+            dr.concluded = {
+                "state": dr.state,
+                "holder_case": None if dr.state != DB_BUSY else dr.holder_case,
+                "disabled_reason": dr.disabled_reason,
+                "version": obs.version if verified else None,
+                "checksum": obs.checksum[:12] if verified and obs.checksum else None,
+                "verified": verified,
+                "restore_count": dr.restore_count,
+                "last_verified": (
+                    {"version": last_ok.version, "checksum": last_ok.checksum,
+                     "observed_clock": _fmt_clock(last_ok.observed_at)}
+                    if last_ok is not None else None
+                ),
+                "note": note,
+                "observed_clock": _fmt_clock(obs.observed_at) if obs is not None else None,
+                "concluded_at": finished_at,
+                "concluded_clock": _fmt_clock(finished_at),
+            }
 
 
 class Orchestrator:
@@ -298,8 +444,17 @@ class Orchestrator:
                     r.stop_reason = f"批次初始化恢复样例库失败：{exc}"
                     r.finished_at = time.time()
                     r.wait_ms = int((r.finished_at - r.queued_at) * 1000)
+                batch._conclude(self.db)
+                self._cond.notify_all()
             raise
         for name, info in reset.items():
+            dr = batch.dbs[name]
+            dr.initial = info
+            dr.initial_at = batch.created_at
+            dr.last_verified = DbObservation(
+                name=name, version=SAMPLE_VERSION, checksum=info.checksum,
+                readable=True, observed_at=batch.created_at,
+            )
             batch.log(
                 f"样例初态就绪：{config.DB_META[name]['label']}({name}) "
                 f"checksum={info.checksum}，重置耗时 {info.duration_ms}ms",
@@ -351,20 +506,28 @@ class Orchestrator:
     def list_batches(self) -> list[dict[str, Any]]:
         with self._cond:
             batches = list(self.history) + ([self.current] if self.current else [])
-            out = []
-            for b in reversed(batches):
-                d = b.to_dict()
-                d.pop("events", None)
-                d.pop("cases", None)
-                out.append(d)
-            return out
+        out = []
+        for b in reversed(batches):
+            # 列表只给摘要，不做库观测：避免列表请求受写锁影响、拖慢取消/派工
+            d = b.to_dict(db_manager=None)
+            d.pop("events", None)
+            d.pop("cases", None)
+            out.append(d)
+        return out
 
-    def snapshot(self, batch_id: str | None = None) -> dict[str, Any] | None:
+    def snapshot(
+        self, batch_id: str | None = None, observe_db: bool = True,
+    ) -> dict[str, Any] | None:
+        # 在锁内只构建状态快照（纯内存），绝不做可能等待 SQLite 写锁的文件/数据库 IO；
+        # 运行态的“尽力观测”移到锁外，且每次观测都有短超时、绝不排队。
         with self._cond:
             batch = self._find_batch_locked(batch_id) if batch_id else self.current
             if batch is None:
                 return None
-            return batch.to_dict(db_manager=self.db)
+            snap = batch.to_dict(db_manager=None)
+        if observe_db and self.db is not None:
+            batch.fill_live_observation(snap, self.db)
+        return snap
 
     def wait_for_batch(self, batch: Batch, timeout: float = 120.0) -> Batch:
         """供自测/脚本同步等待批次结束。"""
@@ -476,10 +639,14 @@ class Orchestrator:
                     # 4) 全部终态且执行位全空 -> 批次结束
                     slots_free = all(s["case_id"] is None for s in batch.slots.values())
                     if batch.is_terminal() and slots_free:
+                        batch.finished_at = time.time()
+                        # 结案快照：先冻结各库状态/版本/校验和，再公开批次终态，
+                        # 避免外部在“已结束但尚未冻结”的窗口读到未知值。
+                        # 观测不排队等写锁，核实不到的值标未知并注明上次核验值。
+                        batch._conclude(db_manager=self.db)
                         batch.status = (
                             BATCH_CANCELLED if batch.cancel_requested else BATCH_DONE
                         )
-                        batch.finished_at = time.time()
                         self._summarize(batch)
                         cond.notify_all()
                         return
@@ -501,6 +668,9 @@ class Orchestrator:
             dr = batch.dbs[d]
             dr.state = DB_BUSY
             dr.holder_case = rec.id
+            # 新持有者开始写库：旧的上次核验值不可再作为当前值展示
+            dr.last_verified = None
+
         batch.slots[slot_id] = {"id": slot_id, "case_id": rec.id, "started_at": now}
         db_labels = "、".join(config.DB_META[d]["label"] for d in rec.case.dbs)
         batch.log(
@@ -584,6 +754,10 @@ class Orchestrator:
                     dr.holder_case = None
                     dr.restore_count += 1
                     dr.last_restore = rr
+                    dr.last_verified = DbObservation(
+                        name=name, version=SAMPLE_VERSION, checksum=rr.checksum,
+                        readable=True, observed_at=rr.at,
+                    )
                     batch.log(
                         f"恢复成功：{config.DB_META[name]['label']}({name}) "
                         f"{info.duration_ms}ms checksum={info.checksum}"
@@ -593,7 +767,7 @@ class Orchestrator:
                     cond.notify_all()
             except RestoreError as exc:
                 rr = RestoreRecord(db=name, ok=False, duration_ms=0, error=str(exc),
-                                   injected=fault.get("mode"))
+                                   injected=fault.get("mode"), at=time.time())
                 rec.restores.append(rr)
                 with cond:
                     dr = batch.dbs[name]

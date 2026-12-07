@@ -12,7 +12,7 @@ import os
 import shutil
 import sqlite3
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -41,6 +41,35 @@ class RestoreInfo:
             "checksum": self.checksum,
             "error": self.error,
             "injected": self.injected,
+        }
+
+
+@dataclass
+class DbObservation:
+    """一次尽力而为（不等待）的库状态观测。
+
+    用于批次详情展示：读取时绝不排队等 SQLite 写锁。
+    `readable=False` 表示版本/校验和这次没读全，调用方应标为未知
+    或改用上次已核验的值。
+    """
+
+    name: str
+    version: str | None = None
+    checksum: str | None = None
+    readable: bool = False
+    locked: bool = False
+    note: str | None = None
+    observed_at: float = field(default_factory=time.time)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "version": self.version,
+            "checksum": self.checksum,
+            "readable": self.readable,
+            "locked": self.locked,
+            "note": self.note,
+            "observed_at": self.observed_at,
         }
 
 
@@ -216,6 +245,57 @@ class DatabaseManager:
                 conn.close()
         except sqlite3.DatabaseError:
             return None
+
+    def read_version_observe(self, name: str, timeout: float = 0.15) -> tuple[str | None, bool]:
+        """尽力读取版本：不排队等写锁。返回 (version, locked)。
+
+        读不到（锁/IO 错误）时返回 (None, True 或 False)，调用方必须按“未知”处理。
+        """
+        try:
+            conn = sqlite3.connect(
+                f"file:{self.runtime_path(name)}?mode=ro", uri=True, timeout=timeout,
+            )
+            try:
+                row = conn.execute("SELECT version FROM schema_version").fetchone()
+                return (row[0] if row else None, False)
+            finally:
+                conn.close()
+        except sqlite3.OperationalError as exc:
+            locked = "locked" in str(exc).lower() or "busy" in str(exc).lower()
+            return (None, locked)
+        except sqlite3.DatabaseError:
+            return (None, False)
+
+    def checksum_observe(self, name: str) -> str | None:
+        """尽力计算 runtime 校验和；文件不可读或计算期间被改写时返回 None。"""
+        path = self.runtime_path(name)
+        try:
+            before = path.stat()
+            digest = sha256_file(path)
+            after = path.stat()
+        except OSError:
+            return None
+        # 哈希期间文件被替换/追加（如 SQLite 写事务）则此校验和不对应任一稳定状态
+        if (before.st_mtime_ns, before.st_size) != (after.st_mtime_ns, after.st_size):
+            return None
+        return digest
+
+    def observe(self, name: str) -> DbObservation:
+        """尽力观测库的当前版本与校验和，绝不因写锁而阻塞详情查询。"""
+        checksum = self.checksum_observe(name)
+        version, locked = self.read_version_observe(name)
+        if checksum is not None and version is not None:
+            return DbObservation(name=name, version=version, checksum=checksum, readable=True)
+        if locked:
+            note = "库正被写事务占用（SQLite 写锁），本次未排队等待"
+        elif checksum is None:
+            note = "库文件当前不可读"
+        else:
+            note = "schema_version 当前不可读"
+        return DbObservation(
+            name=name, version=version, checksum=checksum, readable=False,
+            locked=locked, note=note,
+        )
 
 
 def config_sample_version() -> str:

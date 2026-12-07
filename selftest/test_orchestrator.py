@@ -6,14 +6,16 @@
 """
 from __future__ import annotations
 
+import sqlite3
 import threading
 import time
 
 import pytest
 
-from app.catalog import CATALOG, CATALOG_BY_ID
+from app.catalog import CATALOG
 from app.db_manager import DatabaseManager
 from app.orchestrator import (
+    BATCH_DONE,
     STATUS_BLOCKED,
     STATUS_CANCELLED,
     STATUS_PASSED,
@@ -26,22 +28,28 @@ NODE_TO_ID = {c.node: c.id for c in CATALOG}
 
 
 class FakeRunner:
-    """记录执行区间、可脚本化耗时/失败/阻塞的假执行器。"""
+    """记录执行区间、可脚本化耗时/失败/阻塞的假执行器。
 
-    def __init__(self, delays=None, fail_ids=None, block=None):
+    真实 SQLite 库需要由用例真实改动，因此可传入 `mutate` 回调按用例写库。
+    """
+
+    def __init__(self, delays=None, fail_ids=None, block=None, mutate=None):
         self.delays = delays or {}
         self.fail_ids = set(fail_ids or [])
         self.block = block  # (threading.Event, set[case_id])
+        self.mutate = mutate  # callable(db_paths, case_id)
         self.intervals: list[tuple[str, float, float]] = []
         self._lock = threading.Lock()
 
     def build_env(self, db_paths, case_fault):
-        return {"FAKE": "1"}
+        return {"FAKE": "1", "_db_paths": db_paths}
 
     def run(self, node, env, timeout=None):
         cid = NODE_TO_ID[node]
         if self.block and cid in self.block[1]:
             self.block[0].wait(timeout=10)
+        if self.mutate:
+            self.mutate(env.get("_db_paths") or {}, cid)
         delay = float(self.delays.get(cid, 0.02))
         start = time.time()
         time.sleep(delay)
@@ -57,6 +65,31 @@ class FakeRunner:
             summary=f"{cid} fake run rc={rc}",
             counts={"passed": 1} if rc == 0 else {"failed": 1},
         )
+
+
+class GateRunner:
+    """可阻塞的执行器：run 等待 gate 放行，用于测试写锁窗口内的派工/取消时序。"""
+
+    def __init__(self, block_ids=()):
+        self.gate = threading.Event()
+        self.started: dict[str, threading.Event] = {
+            cid: threading.Event() for cid in block_ids}
+        self.ran: list[str] = []
+        self._lock = threading.Lock()
+
+    def build_env(self, db_paths, case_fault):
+        return {}
+
+    def run(self, node, env, timeout=None):
+        cid = NODE_TO_ID[node]
+        ev = self.started.get(cid)
+        if ev is not None:
+            ev.set()
+            self.gate.wait(timeout=30)
+        with self._lock:
+            self.ran.append(cid)
+        return PytestResult(node=node, returncode=0, output=f"[gate] {cid}",
+                            duration_ms=1, summary=f"{cid} passed", counts={"passed": 1})
 
 
 def run_sync(orch: Orchestrator, ids, faults=None, timeout: float = 120.0):
@@ -370,3 +403,201 @@ def test_api_rejects_second_concurrent_batch(tmp_path):
             break
         time.sleep(0.25)
     assert snap["status"] == "done"
+
+
+# ------------------------------------------------ 跨批次回查：结案值冻结
+def _db_by_name(snap):
+    return {d["name"]: d for d in snap["dbs"]}
+
+
+def _bump_version(paths, cid):
+    """模拟用例真实升级提交：把库版本改成 1.1.0（供 FakeRunner.mutate 使用）。"""
+    for name, path in paths.items():
+        conn = sqlite3.connect(str(path), timeout=15)
+        try:
+            conn.execute("UPDATE schema_version SET version = '1.1.0'")
+            conn.commit()
+        finally:
+            conn.close()
+
+
+def test_history_batch_detail_freezes_concluded_state(tmp_path):
+    """上一批结案后重开新批：旧批详情必须保留结案时的状态/版本/校验和。
+
+    回归缺陷：历史批次详情曾实时读当前 runtime 文件，主库仍显示“停用”，
+    版本/校验和却变成新批次重置后的 1.0.0 初态（自相矛盾）。
+    """
+    dm = DatabaseManager(tmp_path / "data")
+    fake = FakeRunner(delays={"audit_upgrade": 0.03, "main_upgrade": 0.03,
+                              "report_upgrade": 0.03}, mutate=_bump_version)
+    orch = Orchestrator(dm, fake)
+    client = create_app(orch).test_client()
+
+    faults = {"restore_faults": {"audit": {"mode": "error"}}}
+    b1 = run_sync(orch, ["audit_upgrade", "main_upgrade"], faults=faults, timeout=30)
+    old = _db_by_name(orch.snapshot(b1.id))
+    assert old["audit"]["state"] == "disabled"
+    # 审计库恢复失败，runtime 保留用例升级后的脏状态（1.1.0），结案时实测
+    assert old["audit"]["source"] == "concluded"
+    assert old["audit"]["version"] == "1.1.0"
+    assert old["audit"]["checksum"]
+    audit_ver, audit_sum = old["audit"]["version"], old["audit"]["checksum"]
+    assert b1.dbs["audit"].concluded["disabled_reason"]
+
+    # 再开一批只跑报表库
+    b2 = orch.start_batch(["report_upgrade"])
+    orch.wait_for_batch(b2, timeout=60)
+    assert b2.status == BATCH_DONE
+
+    # 走批次详情接口回查旧批：状态、版本、校验和都仍是结案值
+    resp = client.get(f"/api/batches/{b1.id}")
+    assert resp.status_code == 200
+    again = _db_by_name(resp.get_json()["batch"])
+    assert again["audit"]["state"] == "disabled"
+    assert again["audit"]["version"] == audit_ver == "1.1.0"
+    assert again["audit"]["checksum"] == audit_sum
+    assert again["audit"]["source"] == "concluded"
+    assert "注入故障" in (again["audit"]["disabled_reason"] or "")
+    # 新批所有库重置为 1.0.0，但不影响旧批的结案值
+    new = _db_by_name(orch.snapshot(b2.id))
+    assert new["audit"]["state"] == "ready"
+    assert new["audit"]["version"] == "1.0.0"
+    assert new["audit"]["checksum"] != audit_sum
+
+    # 历史列表也不再混入当前文件值
+    listed = client.get("/api/batches").get_json()["batches"]
+    row = next(b for b in listed if b["id"] == b1.id)
+    assert _db_by_name(row)["audit"]["version"] == audit_ver
+
+
+def test_conclude_marks_unverifiable_values_unknown_with_last_verified_note(tmp_path):
+    """结案时读不到（写锁）的库：版本/校验和标未知，并注明取自上次核验。"""
+    dm = DatabaseManager(tmp_path / "data")
+    fake = FakeRunner(delays={"main_upgrade": 0.02})
+    orch = Orchestrator(dm, fake)
+    batch = run_sync(orch, ["main_upgrade"], timeout=30)
+
+    # 模拟结案观测时主库读不到（写锁/短超时失败）
+    from app.db_manager import DbObservation
+
+    def unreadable(name):
+        return DbObservation(name=name, readable=False, locked=True,
+                             note="库正被写事务占用（SQLite 写锁），本次未排队等待")
+
+    real_observe = dm.observe
+    dm.observe = unreadable
+    try:
+        # 重新走一次结案冻结（批次已结束，可重复执行）
+        batch._conclude(db_manager=dm)
+    finally:
+        dm.observe = real_observe
+
+    d = _db_by_name(orch.snapshot(batch.id))["main"]
+    assert d["version"] is None and d["checksum"] is None
+    assert d["source"] == "concluded"
+    assert "未核实" in (d["note"] or "")
+    # note 里注明上次核验值（成功恢复后的 1.0.0 与校验和），但不是结案实测值
+    assert "1.0.0" in d["note"]
+    assert dm.golden_checksum("main")[:12] in d["note"]
+
+
+def test_detail_query_does_not_wait_on_sqlite_write_lock(tmp_path):
+    """详情查询碰上 SQLite 独占写锁：立刻返回，不可核实值标未知，不排队等待。"""
+    dm = DatabaseManager(tmp_path / "data")
+    fake = FakeRunner(delays={"main_upgrade": 0.02})
+    orch = Orchestrator(dm, fake)
+    batch = run_sync(orch, ["main_upgrade"], timeout=30)
+    assert batch.status == BATCH_DONE
+    # 清掉结案快照，验证“运行态观测”路径也会即时返回
+    for dr in batch.dbs.values():
+        dr.concluded = None
+
+    hog = sqlite3.connect(dm.runtime_path("main"), timeout=2, isolation_level=None)
+    hog.execute("BEGIN EXCLUSIVE")  # DELETE 日志模式下阻断其他连接的读
+    try:
+        # 断言锁确实生效：普通连接读超时
+        probe = sqlite3.connect(dm.runtime_path("main"), timeout=0)
+        with pytest.raises(sqlite3.OperationalError):
+            probe.execute("SELECT version FROM schema_version").fetchone()
+        probe.close()
+
+        t0 = time.monotonic()
+        snap = orch.snapshot(batch.id)
+        elapsed = time.monotonic() - t0
+        d = _db_by_name(snap)["main"]
+        assert elapsed < 0.5, f"详情查询被写锁拖住 {elapsed:.2f}s"
+        # 版本/校验和读不到：要么标未知，要么明确注明取自上次核验，不得冒充实时值
+        if d["version"] is None and d["checksum"] is None:
+            assert d["source"] in ("unknown", "concluded")
+        else:
+            assert d["source"] in ("last_verified", "concluded")
+            assert "上次核验" in (d["note"] or "") or d["source"] == "concluded"
+        assert "写锁" in (d["note"] or "")
+    finally:
+        hog.execute("ROLLBACK")
+        hog.close()
+
+    # 锁释放后同一详情又读到稳定值
+    d = _db_by_name(orch.snapshot(batch.id))["main"]
+    assert d["source"] == "live"
+    assert d["version"] == "1.0.0"
+
+def test_cancel_and_dispatch_do_not_wait_on_locked_detail_query(tmp_path):
+    """写锁期间取消排队用例、派发不依赖该库的用例，都不等详情查询结束。
+
+    用一个“读接口卡住”的数据库管理器模拟详情观测被外部长时间阻塞，
+    证明编排（取消/派工）走的是库状态机，不经过详情读取路径。
+    """
+    dm = DatabaseManager(tmp_path / "data")
+    fake = GateRunner(block_ids={"main_upgrade"})
+    orch = Orchestrator(dm, fake)
+    client = create_app(orch).test_client()
+
+    batch = orch.start_batch(["main_upgrade", "main_backfill", "report_upgrade"])
+    assert fake.started["main_upgrade"].wait(timeout=10)
+
+    # 让新建连接/读取路径直接抛“锁”，证明取消与派工完全不经过 SQLite 读取
+    def locked(*args, **kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    real_connect = sqlite3.connect
+    sqlite3.connect = locked
+    detail_result = {}
+    try:
+        # 0) 详情查询会撞上写锁：必须快速返回（标未知/上次核验），不排队等待
+        t0 = time.monotonic()
+        snap = client.get(f"/api/batches/{batch.id}").get_json()["batch"]
+        detail_elapsed = time.monotonic() - t0
+        assert detail_elapsed < 1.0, f"详情查询被写锁拖住 {detail_elapsed:.2f}s"
+        main_d = _db_by_name(snap)["main"]
+        assert "写锁" in (main_d["note"] or "")
+
+        # 1) 写锁仍在时，不依赖 main 的用例照常派发并跑完
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            if by_id(batch)["report_upgrade"].status == STATUS_PASSED:
+                break
+            time.sleep(0.02)
+        assert by_id(batch)["report_upgrade"].status == STATUS_PASSED
+        assert "main_backfill" not in fake.ran  # main 被占用，必须继续排队
+
+        # 2) 写锁仍在时，取消请求立刻生效：排队用例立即 cancelled
+        t0 = time.monotonic()
+        resp = client.post(f"/api/batches/{batch.id}/cancel")
+        cancel_elapsed = time.monotonic() - t0
+        assert resp.status_code == 200, resp.get_data(as_text=True)
+        assert cancel_elapsed < 1.0, f"取消请求被写锁拖住 {cancel_elapsed:.2f}s"
+        # 取消被立即受理；协调器下一拍把排队用例标为 cancelled（不等任何 DB 读）
+        deadline = time.time() + 2
+        while time.time() < deadline:
+            if by_id(batch)["main_backfill"].status == STATUS_CANCELLED:
+                break
+            time.sleep(0.02)
+        assert by_id(batch)["main_backfill"].status == STATUS_CANCELLED
+    finally:
+        sqlite3.connect = real_connect
+
+    # 放行在跑用例，批次正常收尾（结案观测此时连接已恢复）
+    fake.gate.set()
+    orch.wait_for_batch(batch, timeout=30)
+    assert batch.status == "cancelled"

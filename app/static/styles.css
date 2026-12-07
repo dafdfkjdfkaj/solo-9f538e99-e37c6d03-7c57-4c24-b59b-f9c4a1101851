@@ -85,6 +85,13 @@ code { font-family: var(--mono); font-size: .9em; background: var(--gray-bg); pa
 .db-meta-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12.5px; color: var(--ink-2); }
 .db-checksum { font-family: var(--mono); font-size: 11.5px; color: var(--ink-3); }
 .db-fault-line { margin-top: 8px; font-size: 12px; color: var(--amber); }
+.src-tag {
+  display: inline-block; padding: 1px 7px; border-radius: 6px; font-size: 11px;
+  border: 1px solid var(--line); color: var(--ink-2); background: var(--gray-bg);
+}
+.src-stale { color: var(--amber); background: var(--amber-bg); border-color: #fcd34d; }
+.src-unknown { color: var(--ink-3); background: transparent; }
+.db-note { margin-top: 6px; font-size: 11.5px; color: var(--ink-3); line-height: 1.45; }
 
 /* ---------- badges / status ---------- */
 .badge {

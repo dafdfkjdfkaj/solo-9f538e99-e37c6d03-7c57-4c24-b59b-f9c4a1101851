@@ -41,6 +41,13 @@
     disabled: { label: "本批停用", cls: "st-disabled" },
   };
   const DB_CHIP_CLS = { main: "chip-main", report: "chip-report", audit: "chip-audit" };
+  const DB_SOURCE_META = {
+    live: { label: "实时读取", cls: "" },
+    concluded: { label: "结案快照", cls: "" },
+    last_verified: { label: "取自上次核验", cls: "src-stale" },
+    unknown: { label: "未知", cls: "src-unknown" },
+    none: { label: "未知", cls: "src-unknown" },
+  };
   const DB_CARD_CLS = { main: "db-badge-main", report: "db-badge-report", audit: "db-badge-audit" };
 
   let catalog = [];
@@ -264,22 +271,35 @@
   function renderDbCards(batch) {
     const dbs = batch ? batch.dbs : dbMeta.map((d) => ({
       ...d, state: "ready", holder_case: null, disabled_reason: null,
-      last_restore: null, checksum: null, version: null, restore_count: 0,
+      last_restore: null, checksum: null, version: null, source: "none", note: null,
+      restore_count: 0,
     }));
+    const concluded = !!(batch && batch.status !== "running");
     els.dbCards.innerHTML = dbs.map((d) => {
       const st = DB_STATE_META[d.state] || DB_STATE_META.ready;
       let extra = "";
       if (d.state === "disabled") {
         extra = `<div class="db-fault-line">⛔ ${escapeHtml(d.disabled_reason || "恢复失败，本批停用")}</div>`;
-      } else if (d.last_restore) {
+      } else if (d.last_restore && !concluded) {
         const lr = d.last_restore;
         extra = `<div class="db-meta-row" style="margin-top:8px">
           <span class="${lr.ok ? "restore-ok" : "restore-bad"}">${lr.ok ? "✓ 上次恢复成功" : "✗ 恢复失败"} · ${lr.duration_ms}ms${lr.injected ? "（注入:" + lr.injected + "）" : ""}</span>
           <span class="db-checksum">${lr.checksum ? "sha " + escapeHtml(lr.checksum) : ""}</span>
         </div>`;
-      } else if (d.version) {
-        extra = `<div class="db-meta-row" style="margin-top:8px"><span>schema_version=${escapeHtml(d.version)}</span></div>`;
       }
+      const src = DB_SOURCE_META[d.source] || DB_SOURCE_META.unknown;
+      const ver = d.version == null
+        ? `<span class="src-unknown">版本未知</span>`
+        : `schema_version=${escapeHtml(d.version)}`;
+      const chk = d.checksum
+        ? `sha256 ${escapeHtml(d.checksum)}`
+        : `<span class="src-unknown">校验和未知</span>`;
+      const srcBadge = `<span class="src-tag ${src.cls}" title="${escapeHtml(d.note || "")}">${src.label}</span>`;
+      const noteLine = d.note ? `<div class="db-note">${escapeHtml(d.note)}</div>` : "";
+      const clock = d.observed_clock ? ` · ${escapeHtml(d.observed_clock)}` : "";
+      const concludedLine = (concluded && d.concluded)
+        ? `<div class="db-note">结案于 ${escapeHtml(d.concluded.concluded_clock || "")} · 持有/停用状态已冻结</div>`
+        : "";
       const holder = d.holder_case ? ` · 占用用例 ${escapeHtml(d.holder_case)}` : "";
       return `
       <div class="db-card ${DB_CARD_CLS[d.name] || ""}">
@@ -292,9 +312,15 @@
         <div class="db-desc">${escapeHtml(d.desc || "")}</div>
         <div class="db-meta-row">
           <span class="badge ${st.cls}"><span class="b-dot"></span>${st.label}${holder}</span>
-          <span class="db-checksum">${d.checksum ? "sha256 " + escapeHtml(d.checksum) : ""}</span>
+          ${srcBadge}
+        </div>
+        <div class="db-meta-row" style="margin-top:8px">
+          <span>${ver}</span>
+          <span class="db-checksum">${chk}${clock}</span>
         </div>
         ${extra}
+        ${concludedLine}
+        ${noteLine}
       </div>`;
     }).join("");
   }

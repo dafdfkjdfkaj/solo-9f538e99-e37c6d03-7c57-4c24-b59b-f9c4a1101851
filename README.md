@@ -18,8 +18,10 @@
 | 指定库恢复变慢 / 报错 | 页面③按库选择 `恢复变慢(秒)` 或 `恢复报错`，在恢复闸门注入 |
 | 恢复失败的库本批停用，其他库照常 | 恢复异常 → 该库 `DISABLED`；后续依赖它的用例 `blocked` 并写明原因；其余库继续调度 |
 | 显示等待时间、实跑结果/停跑原因 | 结果表含等待 ms、pytest 耗时、状态徽章、pytest 汇总、停跑原因、逐库恢复结果；点行展开完整 pytest 输出；另有实时事件流 |
+| 批次详情跨批次回查 | 批次结案时冻结各库状态/版本/校验和；历史批次详情不再读当前文件。结案时无法核实的值标“未知”并注明上次核验值 |
+| 详情查询遇 SQLite 写锁不排队等待 | 库观测为“尽力读取”（短超时、不排队）；读不到标未知/取自上次核验。取消排队用例、派发不依赖该库的用例走内存状态机，完全不经详情读写 |
 | Docker Compose 启动 | `Dockerfile` + `docker-compose.yml`（gunicorn gthread，健康检查，命名卷持久化样例库） |
-| 自测同库争用与写后恢复 | `selftest/` 11 项（含真实 pytest 子进程 E2E 与 HTTP API 测试），`bash scripts/selftest.sh` |
+| 自测同库争用与写后恢复 | `selftest/` 15 项（含跨批次回查、写锁期间取值/取消/派工、真实 pytest 子进程 E2E 与 HTTP API 测试），`bash scripts/selftest.sh` |
 
 ## 用 Docker Compose 启动（推荐）
 
@@ -61,6 +63,7 @@ python3 -m app.server                # 默认 0.0.0.0:8000
 ## 值班操作流程
 
 1. 打开页面，顶部①区查看三个样例库状态（每批开始都会重置为 1.0.0 初态）。
+   库卡片上的来源徽章（`实时读取` / `取自上次核验` / `结案快照` / `未知`）表示版本/校验和从哪来。
 2. 在②区勾选本批用例（默认全选 7 例）。用例上的彩色库标签表示它要独占的库。
 3. （可选）在③区配置故障演练：
    - **提交后失败**：勾选并选择目标用例（如“主库+报表库 双库联升”）；
@@ -70,6 +73,12 @@ python3 -m app.server                # 默认 0.0.0.0:8000
    点击任意行展开完整 pytest 输出（含升级摘要与断言细节）。
 6. 若某库恢复报错，①区该库变为“本批停用”并显示原因；结果表中依赖它的用例显示“停跑”及原因，
    不依赖它的用例继续执行。下一批启动时三库会重新从 golden 重置，停用状态不跨批。
+7. 批次结束即**结案快照**：当时各库的状态、版本、校验和、来源都会冻结；之后再开新批，
+   回查旧批详情仍显示旧批结案值（不会变成新批重置后的 1.0.0）。
+   - ①区每张库卡片的徽章（`实时读取` / `取自上次核验` / `结案快照` / `未知`）标明值来源；
+   - 详情查询碰到 SQLite 写锁时**不排队等待**：本次读不到就标为未知或注明“取自上次核验”，
+     查询几百毫秒内返回；取消排队用例、派发不依赖被锁库的用例都不受详情查询影响。
+   - 需要只看不读库的详情（例如界面上刷新时怕拖慢）可加 `?observe=0`。
 
 ### 建议的演练批次
 
@@ -110,7 +119,9 @@ curl -s -X POST http://localhost:8000/api/batches \
 
 # 轮询批次快照
 curl -s http://localhost:8000/api/batches/<batch_id> | python3 -m json.tool
-# 取消排队用例（在跑用例会跑完并完成恢复）
+# 只取已知状态/结案快照，不做库观测（不读 SQLite，立即返回）
+curl -s 'http://localhost:8000/api/batches/<batch_id>?observe=0'
+# 取消排队用例（在跑用例会跑完并完成恢复；不等待详情查询）
 curl -s -X POST http://localhost:8000/api/batches/<batch_id>/cancel
 ```
 
@@ -121,7 +132,7 @@ bash scripts/selftest.sh          # = python3 -m pytest selftest -v
 # 或直接 python3 -m pytest        # pytest.ini 的 testpaths=selftest
 ```
 
-`selftest/test_orchestrator.py` 覆盖：
+`selftest/test_orchestrator.py` 覆盖（15 项）：
 
 - 不共用库的用例在两执行位真实时间重叠并行；
 - 同库用例执行区间不重叠、等待时间覆盖前例实跑+恢复；
@@ -131,7 +142,11 @@ bash scripts/selftest.sh          # = python3 -m pytest selftest -v
 - 目录全部节点可被 pytest 收集；
 - **真实 pytest 子进程**写库后，runtime 与 golden  sha256 逐字节一致（写后恢复）；
 - 真实“提交后失败 + 恢复报错”端到端；
-- Flask test_client 的完整 API 流程、入参校验与同批次并发 409。
+- Flask test_client 的完整 API 流程、入参校验与同批次并发 409；
+- **跨批次回查**：旧批结案后重开新批，旧批详情仍保留“停用 + 结案时版本/校验和”，
+  不随新批重置变为 1.0.0；结案时读不到的库标未知并注明上次核验值；
+- **SQLite 写锁**：详情查询在独占写锁下仍快速返回（标未知/上次核验，不排队）；
+- **写锁期间编排**：取消排队用例、派发不依赖被锁库的用例都不经 SQLite 读取，立即生效。
 
 ## 目录结构
 
@@ -153,7 +168,7 @@ bash scripts/selftest.sh          # = python3 -m pytest selftest -v
 │   ├── conftest.py        # REG_DB_* 注入、connect 夹具、提交后失败钩子
 │   ├── migrations.py      # 三库 1.0→1.1 升级操作
 │   └── test_*.py          # 4 个单库 + 2 个双库联写 + 1 个三库齐升
-├── selftest/              # 平台自测（11 项）
+├── selftest/              # 平台自测（15 项）
 └── scripts/               # seed_dbs.py、entrypoint.sh、run_local.sh、selftest.sh
 ```
 
@@ -165,4 +180,9 @@ bash scripts/selftest.sh          # = python3 -m pytest selftest -v
   恢复失败的库在本批内永久 `disabled`，不做自动重试（避免在脏快照上反复跑）。
 - **批次状态在单进程内存中**（本地 CI 控制台定位）：服务重启后历史批次不保留；
   样例库文件与 golden 持久化在 `data/` 或 Compose 命名卷中。
+- **批次详情不代读当前文件来“补历史值”**：结案快照是唯一的历史数据源；结案时
+  读不到就是未知（可附上次核验值），避免把下一批重置后的 1.0.0 冒充旧批结案值。
+- **库观测绝不排队等写锁**：`DatabaseManager.observe()` 用短超时只读连接 + 校验前后
+  stat，不做 `Timeout=默认 5s` 的等待；详情接口因此不会被某个长写事务卡住，
+  取消/派工更不经过该路径。
 - 生产化如需多副本/多机，需要把调度状态外置（如 Redis/DB 锁）并把执行位做成 worker 池。

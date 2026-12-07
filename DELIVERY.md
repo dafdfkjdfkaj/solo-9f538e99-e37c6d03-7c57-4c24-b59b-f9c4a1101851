@@ -3,7 +3,70 @@
 - 交付目录：`/workspace`（git 仓库，初始提交为空仓库；本次新增全部文件均在工作区，**未代为提交**）
 - 交付时间：2026-12-07
 - 运行入口：`docker compose up --build` → http://localhost:8000
-- 本地自测：`bash scripts/selftest.sh`（最近一次结果：**11 passed in 6.99s**）
+- 本地自测：`bash scripts/selftest.sh`（最近一次结果：**15 passed in 7.71s**）
+
+---
+
+## 〇、本轮修复（批次详情历史值 / SQLite 写锁）
+
+### 0.1 问题复现
+- 场景：一批里审计库恢复报错→本批停用；批次结束后再开一批只跑报表库。
+- 旧行为：回查上一批详情时，主库/审计库仍显示“本批停用”，但版本和校验和
+  被**实时读取当前 runtime 文件**，于是变成了新批次重置后的 `1.0.0` 初态
+  （与“停用”自相矛盾，历史结论无法留档）。
+- 实测复现（修复前）：旧批审计库 `state=disabled version=1.1.0 checksum=df6a…`，
+  新批开始后回查变成 `state=disabled version=1.0.0 checksum=cd1f…`。
+
+### 0.2 修复内容
+1. **批次结案快照（`Batch._conclude`）**：批次进入终态时，在同一临界区内冻结每个库的
+   `state / disabled_reason / version / checksum / verified / restore_count / 冻结时刻`，
+   之后历史批次详情只读该快照，**不再读当前文件**。先冻结再公开终态，避免
+   “已结束但值未冻结”的窗口。批次初始化失败路径同样冻结。
+2. **值来源显式化**：库详情增加 `source`（`live` 实时读取 / `last_verified` 取自上次核验 /
+   `concluded` 结案快照 / `unknown` 未知 / `none` 未观测）和 `note` 说明；
+   页面①区库卡片显示来源徽章与说明文字，历史批次显示“结案快照”。
+3. **结案时无法核实就标未知**：结案观测读不到（写锁/IO）时版本与校验和置空，
+   `note` 写明“结案时未核实（原因）；上次核验值取自 HH:MM:SS：1.0.0 / sha…”；
+   不把上次核验值冒充成结案实测值。
+4. **详情查询不排队等写锁**：
+   - `DatabaseManager.observe()`：只读连接 `timeout=0.15s`（默认曾为 5s）+ 校验和计算前后
+     比对 `stat`（哈希期间文件被改写则视为不可读），失败即返回“未知”，永不排队；
+   - `Orchestrator.snapshot()` 只在锁内构建纯内存快照，库观测移到锁外；
+   - 详情接口支持 `?observe=0` 完全跳过观测；
+   - `POST /api/batches`（启动响应）、`POST /cancel`、`GET /api/batches`（历史列表）都不做
+     库观测，因此**取消排队用例、派发不依赖该库的用例、以及详情查询本身**都不会被写锁拖住
+     （派工/取消走内存库状态机，本就不经过详情读写路径）。
+5. **运行中读不到值的展示**：可标未知，也可注明“取自上次核验”；某库被新用例接管时
+   清空其“上次核验值”，避免把上一个用例前的旧快照当作当前值。
+
+### 0.3 本轮实测
+- `bash scripts/selftest.sh` → **15 passed in 7.71s**（新增 4 项，见下）。
+- 真实 HTTP（gunicorn 与 Dockerfile CMD 同款参数，独立数据目录）：
+  - 跨批次回查：批次1（审计恢复报错）`audit disabled 1.1.0 sha 9dcf…` → 批次2 只跑报表库
+    （`audit ready 1.0.0 sha cd1f…`）→ 回查批次1 仍为 `audit disabled 1.1.0 sha 9dcf…`
+    （`source=concluded`），响应 ~2.7ms；新批不受旧批停用影响。
+  - 写锁：外部进程对 `main.db` 持 `BEGIN EXCLUSIVE` 时，详情 10 连询单次 2~5ms；
+    报表/审计用例照常派发通过；取消响应 2.4ms。
+  - 慢恢复 + 报表库被外部写锁：主库 restoring 2.5s 期间报表详情单次最多 ~157ms
+    （短超时上限），标 `concluded / version=null / checksum=null` 并注明
+    “结案时未核实（写锁）…上次核验值 1.0.0 / 6852…”；取消 2.7ms，批次正常收尾。
+- `python3 -m py_compile` 全部通过；`node --check app/static/app.js` 通过。
+
+### 0.4 本轮新增自测（4 项）
+1. `test_history_batch_detail_freezes_concluded_state`：跨批次回查结案状态/版本/校验和冻结；
+2. `test_conclude_marks_unverifiable_values_unknown_with_last_verified_note`：结案读不到→未知+上次核验说明；
+3. `test_detail_query_does_not_wait_on_sqlite_write_lock`：独占写锁下详情快速返回、来源/说明正确、解锁后恢复实时值；
+4. `test_cancel_and_dispatch_do_not_wait_on_locked_detail_query`：写锁期间取消排队用例、派发不依赖该库用例立即生效。
+
+### 0.5 待补 / 限制
+1. 仍**未在本沙箱执行 `docker compose up --build`**（环境无 Docker/Compose 运行时）；
+   已用同款 gunicorn 命令做真实 HTTP 冒烟，Compose 配置未改动。
+2. 结案快照与历史批次仍是**单进程内存**；服务重启后历史批次不保留（与既有定位一致）。
+3. 若某个库在结案瞬间正被**外部**长事务写锁（不是调度器持有），结案值会标未知；
+   这是有意行为（不排队等锁），并非数据错误。
+4. 浏览器端交互未做真实点击回归（沙箱无 Chromium）；页面改动仅涉及库卡片渲染，
+   已过 `node --check` 与 Jinja/静态资源 200 冒烟。
+5. 改动仍全部在工作区**未提交 git**（按约定不主动 commit）。
 
 ---
 
@@ -75,7 +138,7 @@
   环境变量、`/api/health` 健康检查、`restart: unless-stopped`）；
 - `scripts/entrypoint.sh`（启动前幂等播种）、`.dockerignore`、`.gitignore`、`requirements.txt`。
 
-### 8. 自动化自测（`selftest/test_orchestrator.py`，11 项）
+### 8. 自动化自测（`selftest/test_orchestrator.py`，15 项）
 调度语义用可脚本化 `FakeRunner` 做确定性验证；另含**真实 pytest 子进程** E2E 与
 Flask test_client HTTP 测试，使用 `tmp_path` 下独立数据目录，不污染交付样例库。
 
@@ -89,7 +152,7 @@ Node（仅用于 `node --check`）；**沙箱内没有 docker / docker-compose /
 
 ### A. 自动化自测：`bash scripts/selftest.sh`
 ```
-11 passed in 6.99s
+15 passed in 7.71s
 ```
 覆盖并通过：
 1. `test_disjoint_db_cases_run_in_two_slots_parallel` —— report/audit 各 sleep 0.6s，
@@ -206,7 +269,7 @@ Node（仅用于 `node --check`）；**沙箱内没有 docker / docker-compose /
 ## 四、复现实验命令清单
 
 ```bash
-# 1) 平台自测（11 项，含真实 pytest 争用/恢复 E2E）
+# 1) 平台自测（15 项，含真实 pytest 争用/恢复 E2E、跨批次回查与写锁）
 bash scripts/selftest.sh
 
 # 2) 本地起服务
@@ -228,6 +291,15 @@ curl -s -X POST localhost:8000/api/batches -H 'Content-Type: application/json' \
 curl -s -X POST localhost:8000/api/batches -H 'Content-Type: application/json' \
   -d '{"case_ids":["main_upgrade","main_backfill"],"faults":{"restore_faults":{"main":{"mode":"slow","delay":2}}}}'
 # 用返回的 batch_id 轮询：curl -s localhost:8000/api/batches/<batch_id>
+# 不读库的详情（立即返回）：curl -s 'localhost:8000/api/batches/<batch_id>?observe=0'
+
+# 5) 跨批次回查：先跑一批含审计恢复报错的批次，再只跑报表库，回查旧批
+curl -s -X POST localhost:8000/api/batches -H 'Content-Type: application/json' \
+  -d '{"case_ids":["audit_upgrade","main_upgrade"],"faults":{"restore_faults":{"audit":{"mode":"error"}}}}'
+curl -s -X POST localhost:8000/api/batches -H 'Content-Type: application/json' \
+  -d '{"case_ids":["report_upgrade"]}'
+# 旧批详情：audit 仍为 disabled + 结案时版本/校验和（source=concluded），不随新批变为 1.0.0
+curl -s localhost:8000/api/batches/<old_batch_id> | python3 -m json.tool
 ```
 
 ## 五、交付文件清单
